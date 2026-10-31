@@ -80,7 +80,6 @@ namespace KWin
         void applyRadius(qreal factor);
 
         RectF lensRect() const;   // global logical coordinates
-        RectF sourceRect() const; // global logical coordinates, clamped to the output
         Rect repaintRect() const; // lens + shadow margin, integer
         bool ensureResources(const RenderViewport &viewport, const QSize &size);
 

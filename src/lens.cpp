@@ -100,11 +100,19 @@ uniform sampler2D sampler;
 uniform float uAberration;   // radial RGB split, in lens-diameter units
 uniform float uRimStrength;
 uniform vec4 uRimColor;
+uniform vec2 uCenter;        // optical center in the captured texture, 0..1
+uniform float uZoom;         // current magnification, 1.0 means no zoom left
 in vec2 texcoord0;
 out vec4 fragColor;
 
 void main()
 {
+    // Dissolve the glass look (aberration, rim, edge darkening) as the lens
+    // zooms back towards 1.0. The magnified content itself already converges
+    // to the unmagnified screen, so by the time zoom hits 1.0 there is nothing
+    // left that could pop away when the effect automatically turns itself off.
+    float detail = smoothstep(1.0, 1.3, uZoom);
+
     vec2 p = texcoord0 * 2.0 - 1.0;
     float r = length(p);
 
@@ -118,19 +126,25 @@ void main()
 
     vec2 dir = r > 1e-5 ? p / r : vec2(0.0);
 
+    // The offscreen texture holds the unzoomed lens area, so the magnification
+    // is applied here instead of by the blit. Effects can warp "uv" freely.
+    vec2 uv = uCenter + (texcoord0 - uCenter) / uZoom;
+
     // Chromatic aberration that grows towards the edge, like a real lens.
-    float ca = uAberration * r * r;
+    // The offset is divided by the zoom to keep its on-screen size constant.
+    float ca = uAberration * r * r * detail;
+    vec2 caOffset = dir * ca * 0.5 / uZoom;
     vec3 col;
-    col.r = texture(sampler, texcoord0 + dir * ca * 0.5).r;
-    col.g = texture(sampler, texcoord0).g;
-    col.b = texture(sampler, texcoord0 - dir * ca * 0.5).b;
+    col.r = texture(sampler, uv + caOffset).r;
+    col.g = texture(sampler, uv).g;
+    col.b = texture(sampler, uv - caOffset).b;
 
     // Glass rim: a thin, slightly soft highlight just inside the edge.
     float rim = smoothstep(0.976, 0.992, r) * (1.0 - smoothstep(0.9975, 1.0, r));
-    col += uRimColor.rgb * (rim * uRimStrength);
+    col += uRimColor.rgb * (rim * uRimStrength * detail);
 
     // Very subtle darkening at the edge gives the lens some depth.
-    col *= 1.0 - 0.10 * smoothstep(0.972, 1.0, r);
+    col *= 1.0 - 0.10 * smoothstep(0.972, 1.0, r) * detail;
 
     fragColor = vec4(col * mask, mask);
 }
@@ -138,16 +152,21 @@ void main()
 
         constexpr char kShadowShader[] = R"GLSL(
 uniform float uShadowAlpha;
+uniform float uZoom;         // current magnification, 1.0 means no zoom left
 in vec2 texcoord0;
 out vec4 fragColor;
 
 void main()
 {
+    // The shadow belongs to the glass rim; fade it together with the rim while
+    // the lens zooms back to 1.0 instead of removing it in a single frame.
+    float detail = smoothstep(1.0, 1.3, uZoom);
+
     vec2 p = texcoord0 * 2.0 - 1.0;
     float r = length(p);
     float a = 1.0 - smoothstep(0.72, 1.0, r);
     a *= a;
-    fragColor = vec4(0.0, 0.0, 0.0, a * uShadowAlpha);
+    fragColor = vec4(0.0, 0.0, 0.0, a * uShadowAlpha * detail);
 }
 )GLSL";
 
@@ -546,31 +565,6 @@ void main()
                      m_radius * 2.0, m_radius * 2.0);
     }
 
-    RectF LensEffect::sourceRect() const
-    {
-        const RectF lens = lensRect();
-        const QSizeF sourceSize(lens.width() / m_zoom, lens.height() / m_zoom);
-        QPointF topLeft(m_center.x() - sourceSize.width() / 2.0,
-                        m_center.y() - sourceSize.height() / 2.0);
-
-        // Keep the sampled rectangle on the output, otherwise the lens shows black
-        // bands near the screen edges.
-        if (LogicalOutput *output = effects->screenAt(cursorPos().toPoint()))
-        {
-            const RectF geometry = output->geometryF();
-            if (geometry.width() >= sourceSize.width())
-            {
-                topLeft.setX(topLeft.x());
-            }
-            if (geometry.height() >= sourceSize.height())
-            {
-                topLeft.setY(topLeft.y());
-            }
-        }
-
-        return RectF(topLeft, sourceSize);
-    }
-
     Rect LensEffect::repaintRect() const
     {
         if (!m_active)
@@ -700,7 +694,9 @@ void main()
             return true;
         }
 
-        if (!m_fbo->blitFromRenderTarget(renderTarget, viewport, sourceRect().toRect(),
+        // Capture the whole lens area at 1:1; the lens shader samples the
+        // magnified sub-rect itself and can therefore warp the lookup freely.
+        if (!m_fbo->blitFromRenderTarget(renderTarget, viewport, logical.toRect(),
                                          Rect(QPoint(0, 0), textureSize)))
         {
             return true;
@@ -729,6 +725,7 @@ void main()
                           float((logical.y() - kShadowMargin) * scale));
             m_shadowShader->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, mvp);
             m_shadowShader->setUniform("uShadowAlpha", 0.35f);
+            m_shadowShader->setUniform("uZoom", float(m_zoom));
 
             const QSizeF shadowSize(textureSize.width() + 2.0 * kShadowMargin * scale,
                                     textureSize.height() + 2.0 * kShadowMargin * scale);
@@ -747,10 +744,14 @@ void main()
             m_lensShader->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, mvp);
             m_lensShader->setUniform("sampler", 0);
 
-            const float zoomBoost = float(std::clamp(m_zoom / 2.5, 0.5, 3.0));
+            const float zoomBoost = float(std::clamp(m_zoom / 2.5, 1.0, 3.0));
             m_lensShader->setUniform("uAberration", 0.009f * zoomBoost);
             m_lensShader->setUniform("uRimStrength", 0.20f);
             m_lensShader->setUniform("uRimColor", QVector4D(1.0f, 1.0f, 1.0f, 1.0f));
+            // The capture is centered on the lens; shifting this would move the
+            // optical center used by the zoom lookup.
+            m_lensShader->setUniform("uCenter", QVector2D(0.5f, 0.5f));
+            m_lensShader->setUniform("uZoom", float(m_zoom));
 
             m_texture->bind();
             vbo->setVertices(makeQuad(QSizeF(textureSize), texMatrix));
