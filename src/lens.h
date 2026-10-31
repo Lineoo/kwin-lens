@@ -61,6 +61,10 @@ namespace KWin
         void setupActions();
 
         void toggle();
+        void setLensEnabled(bool enabled);
+        void setZoomTarget(qreal zoom);
+        bool lensEnabled() const;
+
         void zoomIn();
         void zoomOut();
         void radiusUp();
@@ -83,10 +87,15 @@ namespace KWin
         Rect repaintRect() const; // lens + shadow margin, integer
         bool ensureResources(const RenderViewport &viewport, const QSize &size);
 
-        bool m_active = false;
+        // Default zoom level restored when the lens is turned back on. It is
+        // kept separate from the current zoom because turning the lens off
+        // drives the zoom down to 1.0, which would otherwise erase it.
+        qreal m_defaultZoom = 2.5;
 
-        qreal m_zoom = 2.5;
-        qreal m_targetZoom = 2.5;
+        // Zoom is the only state that decides whether the effect is active:
+        // 1.0 means off, anything above 1.0 means on.
+        qreal m_zoom = 1.0;
+        qreal m_targetZoom = 1.0;
         qreal m_radius = 240.0;
         qreal m_targetRadius = 240.0;
 

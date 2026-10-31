@@ -222,10 +222,13 @@ void main()
         m_center = cursorPos();
         m_targetCenter = m_center;
 
-        // Debug/testing aid: start with the lens visible without pressing a shortcut.
-        m_active = KSharedConfig::openConfig()
-                       ->group(QStringLiteral("Effect-kwin_lens"))
-                       .readEntry("StartActive", false);
+        // Debug/testing aid: start with the lens visible at the default zoom
+        // instead of at 1.0 (which means disabled).
+        const bool startActive = KSharedConfig::openConfig()
+                                     ->group(QStringLiteral("Effect-kwin_lens"))
+                                     .readEntry("StartActive", false);
+        m_zoom = startActive ? m_defaultZoom : kMinZoom;
+        m_targetZoom = m_zoom;
 
         setupActions();
 
@@ -256,9 +259,10 @@ void main()
         //   Zoom=3.0
         //   Radius=260
         const KConfigGroup group = KSharedConfig::openConfig()->group(QStringLiteral("Effect-kwin_lens"));
-        m_targetZoom = std::clamp(group.readEntry("Zoom", kDefaultZoom), kMinZoom, kMaxZoom);
+        // Keep the configured default zoom separate from the current zoom: it
+        // is the value Meta+Alt+Z restores after the lens was driven to 1.0.
+        m_defaultZoom = std::clamp(group.readEntry("Zoom", kDefaultZoom), kMinZoom, kMaxZoom);
         m_targetRadius = std::clamp(group.readEntry("Radius", kDefaultRadius), kMinRadius, kMaxRadius);
-        m_zoom = m_targetZoom;
         m_radius = m_targetRadius;
     }
 
@@ -361,7 +365,7 @@ void main()
     {
         Q_UNUSED(flags)
         // Do not disturb a lens the user is actively using.
-        if (!m_active)
+        if (!isActive())
         {
             loadConfig();
         }
@@ -369,38 +373,82 @@ void main()
 
     bool LensEffect::isActive() const
     {
-        return m_active;
+        // Zoom is the single source of truth for whether the effect runs.
+        // The target keeps the effect alive while it animates down to 1.0 and
+        // the current zoom keeps it alive while it animates away from 1.0.
+        return m_targetZoom > kMinZoom || m_zoom > kMinZoom;
+    }
+
+    bool LensEffect::lensEnabled() const
+    {
+        return m_targetZoom > kMinZoom;
+    }
+
+    void LensEffect::setLensEnabled(bool enabled)
+    {
+        if (enabled)
+        {
+            // Idempotent: enabling an already enabled lens must not discard a
+            // zoom the user has dialed in with the wheel.
+            if (!lensEnabled())
+            {
+                setZoomTarget(m_defaultZoom);
+            }
+            return;
+        }
+
+        setZoomTarget(kMinZoom);
     }
 
     void LensEffect::toggle()
     {
-        m_active = !m_active;
-        m_center = cursorPos();
-        m_targetCenter = m_center;
-        m_animating = false;
-        m_hasLastFrame = false;
-        m_lastRepaintRect = Rect();
-        effects->addRepaintFull();
+        // Express the desired state instead of flipping a separate flag; the
+        // actual transition goes through the idempotent setters below.
+        setLensEnabled(!lensEnabled());
+    }
+
+    void LensEffect::setZoomTarget(qreal zoom)
+    {
+        qreal target = std::clamp(zoom, kMinZoom, kMaxZoom);
+        // Treat values that are only a rounding error above 1.0 as fully off,
+        // otherwise zooming out could leave the effect active forever.
+        if (qFuzzyCompare(target, kMinZoom))
+        {
+            target = kMinZoom;
+        }
+
+        if (qFuzzyCompare(target, m_targetZoom))
+        {
+            return;
+        }
+
+        const bool wasActive = isActive();
+        m_targetZoom = target;
+
+        if (!wasActive)
+        {
+            // Entering the active state: attach the lens to the cursor and
+            // drop the animation bookkeeping of the previous session.
+            m_center = cursorPos();
+            m_targetCenter = m_center;
+            m_animating = false;
+            m_hasLastFrame = false;
+            m_lastRepaintRect = Rect();
+        }
+
+        effects->addRepaint(repaintRect());
     }
 
     void LensEffect::applyZoom(qreal factor)
     {
-        const qreal previous = m_targetZoom;
-        m_targetZoom = std::clamp(m_targetZoom * factor, kMinZoom, kMaxZoom);
-        if (!qFuzzyCompare(previous, m_targetZoom))
-        {
-            if (!m_active && m_targetZoom > 1.0)
-            {
-                toggle();
-            }
-
-            effects->addRepaint(repaintRect());
-        }
+        // The wheel always zooms from the current target zoom. When the lens
+        // is off that target is 1.0, so zooming in grows it up from 1.0.
+        setZoomTarget(m_targetZoom * factor);
     }
 
     void LensEffect::applyRadius(qreal factor)
     {
-        if (!m_active) return;
+        if (!isActive()) return;
         const qreal previous = m_targetRadius;
         m_targetRadius = std::clamp(m_targetRadius * factor, kMinRadius, kMaxRadius);
         if (!qFuzzyCompare(previous, m_targetRadius))
@@ -489,7 +537,7 @@ void main()
         Q_UNUSED(modifiers)
         Q_UNUSED(oldModifiers)
 
-        if (m_active && !m_animating)
+        if (isActive() && !m_animating)
         {
             m_animating = true;
             effects->addRepaint(repaintRect());
@@ -503,7 +551,7 @@ void main()
 
     void LensEffect::slotWindowDamaged()
     {
-        if (m_active)
+        if (isActive())
         {
             effects->addRepaint(repaintRect());
         }
@@ -512,18 +560,6 @@ void main()
     void LensEffect::updateTargetCenter()
     {
         QPointF target = cursorPos();
-
-        // Keep the whole lens (and its shadow) inside the output. Without this the
-        // magnified content near a screen edge ends up exactly at the edge and half
-        // of the lens is simply gone.
-        if (LogicalOutput *output = effects->screenAt(target.toPoint()))
-        {
-            const RectF geometry = output->geometryF();
-            const qreal inset = m_radius + kShadowMargin;
-            target.setX(target.x());
-            target.setY(target.y());
-        }
-
         m_targetCenter = target;
     }
 
@@ -551,11 +587,6 @@ void main()
             m_radius = m_targetRadius;
         }
 
-        if (m_active && qFuzzyCompare(m_zoom, 1.0))
-        {
-            toggle();
-        }
-
         m_animating = m_center != m_targetCenter || m_zoom != m_targetZoom || m_radius != m_targetRadius;
     }
 
@@ -567,7 +598,7 @@ void main()
 
     Rect LensEffect::repaintRect() const
     {
-        if (!m_active)
+        if (!isActive())
         {
             return Rect();
         }
@@ -626,7 +657,7 @@ void main()
 
     void LensEffect::prePaintScreen(ScreenPrePaintData &data)
     {
-        if (m_active)
+        if (isActive())
         {
             const auto now = std::chrono::steady_clock::now();
             double dt = 1.0 / 60.0;
@@ -664,7 +695,7 @@ void main()
 
     void LensEffect::postPaintScreen()
     {
-        if (m_active && m_animating)
+        if (isActive() && m_animating)
         {
             effects->addRepaint(repaintRect());
         }
@@ -679,7 +710,7 @@ void main()
             return false;
         }
 
-        if (!m_active || !effects->isOpenGLCompositing())
+        if (!isActive() || !effects->isOpenGLCompositing())
         {
             return true;
         }
