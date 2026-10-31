@@ -1,0 +1,15 @@
+{
+    "KPlugin": {
+        "Name": "Lens",
+        "Description": "A circular magnifying lens with a custom shader that follows the mouse cursor",
+        "Icon": "zoom",
+        "Authors": [
+            {
+                "Name": "lineo"
+            }
+        ],
+        "License": "GPL-2.0-or-later",
+        "Category": "Accessibility",
+        "EnabledByDefault": false
+    }
+}
