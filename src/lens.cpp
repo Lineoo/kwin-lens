@@ -100,7 +100,6 @@ uniform sampler2D sampler;
 uniform float uAberration;   // radial RGB split, in lens-diameter units
 uniform float uRimStrength;
 uniform vec4 uRimColor;
-uniform vec2 uCenter;        // optical center in the captured texture, 0..1
 uniform float uZoom;         // current magnification, 1.0 means no zoom left
 in vec2 texcoord0;
 out vec4 fragColor;
@@ -126,12 +125,14 @@ void main()
 
     vec2 dir = r > 1e-5 ? p / r : vec2(0.0);
 
-    // The offscreen texture holds the unzoomed lens area, so the magnification
-    // is applied here instead of by the blit. Effects can warp "uv" freely.
-    vec2 uv = uCenter + (texcoord0 - uCenter) / uZoom;
+    // The offscreen texture holds exactly the source area the lens magnifies,
+    // so the quad drawn at the lens size already provides the magnification:
+    // sample the texture 1:1.
+    vec2 uv = texcoord0;
 
     // Chromatic aberration that grows towards the edge, like a real lens.
-    // The offset is divided by the zoom to keep its on-screen size constant.
+    // The offset is divided by the zoom because the quad is zoom times larger
+    // than the texture, which keeps the on-screen split constant.
     float ca = uAberration * r * r * detail;
     vec2 caOffset = dir * ca * 0.5 / uZoom;
     vec3 col;
@@ -597,9 +598,9 @@ void main()
     qreal LensEffect::radius() const
     {
         // The lens grows exactly with the zoom, so the captured source range
-        // (radius / zoom) never changes. The clamp only bounds the offscreen
-        // texture, which would otherwise grow without limit at high zoom.
-        return std::clamp(m_sourceRadius * m_zoom, kMinRadius, kMaxRadius);
+        // (radius / zoom) never changes. The capture texture is sized by the
+        // source range, not by the lens, so zooming costs no extra memory.
+        return m_sourceRadius * m_zoom;
     }
 
     RectF LensEffect::lensRect() const
@@ -727,23 +728,27 @@ void main()
             return true;
         }
 
-        const RectF logical = lensRect();
+        const RectF source(m_center.x() - m_sourceRadius, m_center.y() - m_sourceRadius,
+                           m_sourceRadius * 2.0, m_sourceRadius * 2.0);
+        const RectF lens = lensRect();
         const qreal scale = viewport.scale();
-        const QSize textureSize(std::max(2, qRound(logical.width() * scale)),
-                                std::max(2, qRound(logical.height() * scale)));
+        // Only the source area is captured, at 1:1. Its size does not depend on
+        // the zoom; the lens quad is drawn bigger and the texture is upscaled.
+        const QSize textureSize(std::max(2, qRound(source.width() * scale)),
+                                std::max(2, qRound(source.height() * scale)));
 
         if (!ensureResources(viewport, textureSize))
         {
             return true;
         }
 
-        // Capture the whole lens area at 1:1; the lens shader samples the
-        // magnified sub-rect itself and can therefore warp the lookup freely.
-        if (!m_fbo->blitFromRenderTarget(renderTarget, viewport, logical.toRect(),
+        if (!m_fbo->blitFromRenderTarget(renderTarget, viewport, source.toRect(),
                                          Rect(QPoint(0, 0), textureSize)))
         {
             return true;
         }
+
+        const QSizeF lensSize(lens.width() * scale, lens.height() * scale);
 
         GLVertexBuffer *vbo = GLVertexBuffer::streamingBuffer();
 
@@ -764,14 +769,14 @@ void main()
             ShaderBinder binder(m_shadowShader.get());
 
             QMatrix4x4 mvp = viewport.projectionMatrix();
-            mvp.translate(float((logical.x() - kShadowMargin) * scale),
-                          float((logical.y() - kShadowMargin) * scale));
+            mvp.translate(float((lens.x() - kShadowMargin) * scale),
+                          float((lens.y() - kShadowMargin) * scale));
             m_shadowShader->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, mvp);
             m_shadowShader->setUniform("uShadowAlpha", 0.35f);
             m_shadowShader->setUniform("uZoom", float(m_zoom));
 
-            const QSizeF shadowSize(textureSize.width() + 2.0 * kShadowMargin * scale,
-                                    textureSize.height() + 2.0 * kShadowMargin * scale);
+            const QSizeF shadowSize(lensSize.width() + 2.0 * kShadowMargin * scale,
+                                    lensSize.height() + 2.0 * kShadowMargin * scale);
             QMatrix4x4 identity;
             vbo->setVertices(makeQuad(shadowSize, identity));
             vbo->render(GL_TRIANGLE_STRIP);
@@ -783,7 +788,7 @@ void main()
             ShaderBinder binder(m_lensShader.get());
 
             QMatrix4x4 mvp = viewport.projectionMatrix();
-            mvp.translate(float(logical.x() * scale), float(logical.y() * scale));
+            mvp.translate(float(lens.x() * scale), float(lens.y() * scale));
             m_lensShader->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, mvp);
             m_lensShader->setUniform("sampler", 0);
 
@@ -791,13 +796,10 @@ void main()
             m_lensShader->setUniform("uAberration", 0.009f * zoomBoost);
             m_lensShader->setUniform("uRimStrength", 0.20f);
             m_lensShader->setUniform("uRimColor", QVector4D(1.0f, 1.0f, 1.0f, 1.0f));
-            // The capture is centered on the lens; shifting this would move the
-            // optical center used by the zoom lookup.
-            m_lensShader->setUniform("uCenter", QVector2D(0.5f, 0.5f));
             m_lensShader->setUniform("uZoom", float(m_zoom));
 
             m_texture->bind();
-            vbo->setVertices(makeQuad(QSizeF(textureSize), texMatrix));
+            vbo->setVertices(makeQuad(lensSize, texMatrix));
             vbo->render(GL_TRIANGLE_STRIP);
             m_texture->unbind();
         }
