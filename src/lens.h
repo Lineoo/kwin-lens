@@ -83,6 +83,7 @@ namespace KWin
         void applyZoom(qreal factor);
         void applyRadius(qreal factor);
 
+        qreal radius() const;
         RectF lensRect() const;   // global logical coordinates
         Rect repaintRect() const; // lens + shadow margin, integer
         bool ensureResources(const RenderViewport &viewport, const QSize &size);
@@ -96,8 +97,11 @@ namespace KWin
         // 1.0 means off, anything above 1.0 means on.
         qreal m_zoom = 1.0;
         qreal m_targetZoom = 1.0;
-        qreal m_radius = 240.0;
-        qreal m_targetRadius = 240.0;
+        // Half-width of the screen area the lens captures. It is what zooming
+        // keeps constant: the on-screen radius is m_sourceRadius * m_zoom, so
+        // the lens grows while the magnification goes up.
+        qreal m_sourceRadius = 96.0;
+        qreal m_targetSourceRadius = 96.0;
 
         QPointF m_center;
         QPointF m_targetCenter;

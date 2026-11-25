@@ -262,8 +262,11 @@ void main()
         // Keep the configured default zoom separate from the current zoom: it
         // is the value Meta+Alt+Z restores after the lens was driven to 1.0.
         m_defaultZoom = std::clamp(group.readEntry("Zoom", kDefaultZoom), kMinZoom, kMaxZoom);
-        m_targetRadius = std::clamp(group.readEntry("Radius", kDefaultRadius), kMinRadius, kMaxRadius);
-        m_radius = m_targetRadius;
+        // Radius is the on-screen size at the default zoom; the captured source
+        // area is what stays fixed while zooming, so store that instead.
+        m_sourceRadius = std::clamp(group.readEntry("Radius", kDefaultRadius) / m_defaultZoom,
+                                    kMinRadius, kMaxRadius);
+        m_targetSourceRadius = m_sourceRadius;
     }
 
     void LensEffect::setupActions()
@@ -443,15 +446,16 @@ void main()
     {
         // The wheel always zooms from the current target zoom. When the lens
         // is off that target is 1.0, so zooming in grows it up from 1.0.
+        // radius() follows the zoom, so the captured source range stays put.
         setZoomTarget(m_targetZoom * factor);
     }
 
     void LensEffect::applyRadius(qreal factor)
     {
         if (!isActive()) return;
-        const qreal previous = m_targetRadius;
-        m_targetRadius = std::clamp(m_targetRadius * factor, kMinRadius, kMaxRadius);
-        if (!qFuzzyCompare(previous, m_targetRadius))
+        const qreal previous = m_targetSourceRadius;
+        m_targetSourceRadius = std::clamp(m_targetSourceRadius * factor, kMinRadius, kMaxRadius);
+        if (!qFuzzyCompare(previous, m_targetSourceRadius))
         {
             effects->addRepaint(repaintRect());
         }
@@ -572,7 +576,7 @@ void main()
 
         m_center += (m_targetCenter - m_center) * centerFactor;
         m_zoom += (m_targetZoom - m_zoom) * scaleFactor;
-        m_radius += (m_targetRadius - m_radius) * scaleFactor;
+        m_sourceRadius += (m_targetSourceRadius - m_sourceRadius) * scaleFactor;
 
         if (QLineF(m_center, m_targetCenter).length() < 0.2)
         {
@@ -582,18 +586,26 @@ void main()
         {
             m_zoom = m_targetZoom;
         }
-        if (std::abs(m_radius - m_targetRadius) < 0.05)
+        if (std::abs(m_sourceRadius - m_targetSourceRadius) < 0.05)
         {
-            m_radius = m_targetRadius;
+            m_sourceRadius = m_targetSourceRadius;
         }
 
-        m_animating = m_center != m_targetCenter || m_zoom != m_targetZoom || m_radius != m_targetRadius;
+        m_animating = m_center != m_targetCenter || m_zoom != m_targetZoom || m_sourceRadius != m_targetSourceRadius;
+    }
+
+    qreal LensEffect::radius() const
+    {
+        // The lens grows exactly with the zoom, so the captured source range
+        // (radius / zoom) never changes. The clamp only bounds the offscreen
+        // texture, which would otherwise grow without limit at high zoom.
+        return std::clamp(m_sourceRadius * m_zoom, kMinRadius, kMaxRadius);
     }
 
     RectF LensEffect::lensRect() const
     {
-        return RectF(m_center.x() - m_radius, m_center.y() - m_radius,
-                     m_radius * 2.0, m_radius * 2.0);
+        const qreal r = radius();
+        return RectF(m_center.x() - r, m_center.y() - r, r * 2.0, r * 2.0);
     }
 
     Rect LensEffect::repaintRect() const
