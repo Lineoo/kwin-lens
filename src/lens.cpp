@@ -45,6 +45,9 @@ namespace KWin
         constexpr qreal kMinRadius = 80.0;
         constexpr qreal kMaxRadius = 600.0;
 
+        // Indexed by LensEffect::Style.
+        constexpr std::array<const char *, 3> kStyleNames{"Glass", "Plain", "Warp"};
+
         // Extra logical pixels around the lens used by the drop shadow.
         constexpr qreal kShadowMargin = 24.0;
 
@@ -100,6 +103,11 @@ uniform sampler2D sampler;
 uniform float uAberration;   // radial RGB split, in lens-diameter units
 uniform float uRimStrength;
 uniform vec4 uRimColor;
+uniform float uEdgeShade;    // darkening towards the glass edge
+uniform float uWarp;         // 0 = flat zoom, 1 = blend to 1x at the rim
+uniform vec2 uUvOffset;      // capture rectangle in texture coordinates
+uniform vec2 uUvScale;
+uniform vec4 uUvBounds;      // texel centres of the captured part of the texture
 uniform float uZoom;         // current magnification, 1.0 means no zoom left
 in vec2 texcoord0;
 out vec4 fragColor;
@@ -125,27 +133,50 @@ void main()
 
     vec2 dir = r > 1e-5 ? p / r : vec2(0.0);
 
-    // The offscreen texture holds exactly the source area the lens magnifies,
-    // so the quad drawn at the lens size already provides the magnification:
-    // sample the texture 1:1.
-    vec2 uv = texcoord0;
+    // Radial scale from the lens centre to its rim. Flat sampling is 1.0.
+    // The warped profile keeps the 1x magnification over the inner 60% of the
+    // radius, then compresses the outer ring so that the rim lands exactly on
+    // the plain desktop (1x scale and 1x position), which makes the edge
+    // continuous with the screen around it.
+    float b = 1.0 / uZoom;
+    float a = 1.0 - b;
+    const float r0 = 0.6;
+    const float q = 0.9231;
+    float w = b;
+    if (r > r0) {
+        float t = (r - r0) / (1.0 - r0);
+        // Second factor is normalised so that g(1) = 1 for any zoom.
+        float g = b * r + a * (0.5 * t * t - q * t * t * t / 3.0) / (0.5 - q / 3.0);
+        w = g / r;
+    }
+    w = mix(1.0, w, uWarp);
+
+    // The captured texture may only cover the part of the lens that was on
+    // screen, and may be padded up to the texture-size alignment. The uniforms
+    // map a normalized source offset (p * w) onto that capture.
+    vec2 source = p * w;
+    vec2 uv = uUvOffset + source * uUvScale;
 
     // Chromatic aberration that grows towards the edge, like a real lens.
-    // The offset is divided by the zoom because the quad is zoom times larger
-    // than the texture, which keeps the on-screen split constant.
+    // Scaling with uUvScale keeps its on-screen size constant.
     float ca = uAberration * r * r * detail;
-    vec2 caOffset = dir * ca * 0.5 / uZoom;
+    vec2 caOffset = dir * (ca / uZoom) * uUvScale;
+
+    // Clamp to the texel centres of the captured area: the padding past the
+    // alignment is never written, and screen edges must replicate, not bleed.
+    vec2 lo = uUvBounds.xy;
+    vec2 hi = uUvBounds.zw;
     vec3 col;
-    col.r = texture(sampler, uv + caOffset).r;
-    col.g = texture(sampler, uv).g;
-    col.b = texture(sampler, uv - caOffset).b;
+    col.r = texture(sampler, clamp(uv + caOffset, lo, hi)).r;
+    col.g = texture(sampler, clamp(uv, lo, hi)).g;
+    col.b = texture(sampler, clamp(uv - caOffset, lo, hi)).b;
 
     // Glass rim: a thin, slightly soft highlight just inside the edge.
     float rim = smoothstep(0.976, 0.992, r) * (1.0 - smoothstep(0.9975, 1.0, r));
     col += uRimColor.rgb * (rim * uRimStrength * detail);
 
     // Very subtle darkening at the edge gives the lens some depth.
-    col *= 1.0 - 0.10 * smoothstep(0.972, 1.0, r) * detail;
+    col *= 1.0 - uEdgeShade * smoothstep(0.972, 1.0, r) * detail;
 
     fragColor = vec4(col * mask, mask);
 }
@@ -259,6 +290,7 @@ void main()
         //   [Effect-kwin_lens]
         //   Zoom=3.0
         //   Radius=260
+        //   Style=Plain
         const KConfigGroup group = KSharedConfig::openConfig()->group(QStringLiteral("Effect-kwin_lens"));
         // Keep the configured default zoom separate from the current zoom: it
         // is the value Meta+Alt+Z restores after the lens was driven to 1.0.
@@ -268,6 +300,15 @@ void main()
         m_sourceRadius = std::clamp(group.readEntry("Radius", kDefaultRadius) / m_defaultZoom,
                                     kMinRadius, kMaxRadius);
         m_targetSourceRadius = m_sourceRadius;
+        const QString style = group.readEntry("Style", QStringLiteral("Glass"));
+        m_style = Style::Glass;
+        for (int i = 0; i < int(kStyleNames.size()); ++i)
+        {
+            if (style.compare(QLatin1String(kStyleNames[i]), Qt::CaseInsensitive) == 0)
+            {
+                m_style = Style(i);
+            }
+        }
     }
 
     void LensEffect::setupActions()
@@ -302,6 +343,22 @@ void main()
         m_radiusDownAction->setObjectName(QStringLiteral("LensRadiusDown"));
         m_radiusDownAction->setText(QStringLiteral("Decrease Lens Size"));
         connect(m_radiusDownAction.get(), &QAction::triggered, this, &LensEffect::radiusDown);
+
+        m_styleNextAction = std::make_unique<QAction>();
+        m_styleNextAction->setObjectName(QStringLiteral("LensStyleNext"));
+        m_styleNextAction->setText(QStringLiteral("Next Lens Style"));
+        connect(m_styleNextAction.get(), &QAction::triggered, this, [this]()
+                { cycleStyle(1); });
+        KGlobalAccel::setGlobalShortcut(m_styleNextAction.get(),
+                                        QKeySequence(Qt::META | Qt::ALT | Qt::Key_PageDown));
+
+        m_stylePrevAction = std::make_unique<QAction>();
+        m_stylePrevAction->setObjectName(QStringLiteral("LensStylePrev"));
+        m_stylePrevAction->setText(QStringLiteral("Previous Lens Style"));
+        connect(m_stylePrevAction.get(), &QAction::triggered, this, [this]()
+                { cycleStyle(-1); });
+        KGlobalAccel::setGlobalShortcut(m_stylePrevAction.get(),
+                                        QKeySequence(Qt::META | Qt::ALT | Qt::Key_PageUp));
 
         registerScrollShortcuts();
         registerPinchShortcut();
@@ -482,6 +539,21 @@ void main()
         applyRadius(1.0 / 1.1);
     }
 
+    void LensEffect::cycleStyle(int step)
+    {
+        const int count = int(kStyleNames.size());
+        m_style = Style((int(m_style) + step + count) % count);
+
+        KConfigGroup group = KSharedConfig::openConfig()->group(QStringLiteral("Effect-kwin_lens"));
+        group.writeEntry("Style", QString::fromLatin1(kStyleNames[int(m_style)]));
+        group.sync();
+
+        if (isActive())
+        {
+            effects->addRepaint(repaintRect());
+        }
+    }
+
     bool LensEffect::handleAxisEvent(PointerAxisEvent *event)
     {
         if (event->orientation != Qt::Vertical || m_axisModifiers.isEmpty())
@@ -597,9 +669,9 @@ void main()
 
     qreal LensEffect::radius() const
     {
-        // The lens grows exactly with the zoom, so the captured source range
-        // (radius / zoom) never changes. The capture texture is sized by the
-        // source range, not by the lens, so zooming costs no extra memory.
+        // Pure derivation: the only limits live on the stored source radius
+        // (see applyRadius), so Shift+wheel never runs into a clamp that has
+        // no visible effect and leaves the stored value in a dead zone.
         return m_sourceRadius * m_zoom;
     }
 
@@ -728,24 +800,67 @@ void main()
             return true;
         }
 
-        const RectF source(m_center.x() - m_sourceRadius, m_center.y() - m_sourceRadius,
-                           m_sourceRadius * 2.0, m_sourceRadius * 2.0);
+        const bool glass = m_style == Style::Glass;
+        const bool warp = m_style == Style::Warp;
+        // Warp has to know the unmagnified desktop at the rim, so it captures
+        // the whole lens; the other styles only capture the source area, which
+        // is smaller than the lens by the zoom factor.
+        const qreal half = warp ? radius() : m_sourceRadius;
         const RectF lens = lensRect();
         const qreal scale = viewport.scale();
-        // Only the source area is captured, at 1:1. Its size does not depend on
-        // the zoom; the lens quad is drawn bigger and the texture is upscaled.
-        const QSize textureSize(std::max(2, qRound(source.width() * scale)),
-                                std::max(2, qRound(source.height() * scale)));
 
-        if (!ensureResources(viewport, textureSize))
-        {
-            return true;
-        }
+        // Only the part of the capture that is on this screen has pixels. Clip
+        // it and grow it up to a fixed texture alignment so that zooming does
+        // not reallocate the offscreen texture every frame.
+        constexpr int kTextureAlign = 64;
+        Rect capture = RectF(m_center.x() - half, m_center.y() - half,
+                             half * 2.0, half * 2.0)
+                            .toAlignedRect();
+        capture &= viewport.renderRect().toAlignedRect();
 
-        if (!m_fbo->blitFromRenderTarget(renderTarget, viewport, source.toRect(),
-                                         Rect(QPoint(0, 0), textureSize)))
+        QSize blitSize;
+        QSize textureSize;
+        qreal uvOffsetX = 0.0, uvOffsetY = 0.0, uvScaleX = 0.0, uvScaleY = 0.0;
+        qreal uvMinX = 0.0, uvMinY = 0.0, uvMaxX = 1.0, uvMaxY = 1.0;
+        if (!capture.isEmpty())
         {
-            return true;
+            blitSize = QSize(std::max(1, qRound(capture.width() * scale)),
+                             std::max(1, qRound(capture.height() * scale)));
+            textureSize = QSize((blitSize.width() + kTextureAlign - 1) / kTextureAlign * kTextureAlign,
+                                (blitSize.height() + kTextureAlign - 1) / kTextureAlign * kTextureAlign);
+
+            if (!ensureResources(viewport, textureSize))
+            {
+                return true;
+            }
+            if (!m_fbo->blitFromRenderTarget(renderTarget, viewport, capture,
+                                             Rect(QPoint(0, 0), blitSize)))
+            {
+                return true;
+            }
+
+            // Texture coordinates for a lens-normalized source offset: the
+            // capture may be shifted and smaller than the lens, and the
+            // texture may be padded past the blitted area.
+            const qreal phiX = qreal(blitSize.width()) / textureSize.width();
+            const qreal phiY = qreal(blitSize.height()) / textureSize.height();
+            const qreal capW = capture.width();
+            const qreal capH = capture.height();
+            const qreal dx = capture.x() + capW / 2.0 - m_center.x();
+            const qreal dy = capture.y() + capH / 2.0 - m_center.y();
+            uvScaleX = phiX * half / capW;
+            uvScaleY = phiY * half / capH;
+            uvOffsetX = 0.5 * phiX - phiX * dx / capW;
+            uvOffsetY = 1.0 - 0.5 * phiY + phiY * dy / capH;
+
+            // Stay on the texel centres of the blitted area so linear filtering
+            // never touches the unwritten padding or anything outside the screen.
+            const qreal texW = textureSize.width();
+            const qreal texH = textureSize.height();
+            uvMinX = 0.5 / texW;
+            uvMaxX = phiX - 0.5 / texW;
+            uvMinY = 1.0 - phiY + 0.5 / texH;
+            uvMaxY = 1.0 - 0.5 / texH;
         }
 
         const QSizeF lensSize(lens.width() * scale, lens.height() * scale);
@@ -764,7 +879,7 @@ void main()
         glActiveTexture(GL_TEXTURE0);
 
         // Drop shadow.
-        if (m_shadowShader)
+        if (m_shadowShader && glass)
         {
             ShaderBinder binder(m_shadowShader.get());
 
@@ -783,7 +898,7 @@ void main()
         }
 
         // The lens itself.
-        if (m_lensShader)
+        if (m_lensShader && !capture.isEmpty())
         {
             ShaderBinder binder(m_lensShader.get());
 
@@ -793,9 +908,15 @@ void main()
             m_lensShader->setUniform("sampler", 0);
 
             const float zoomBoost = float(std::clamp(m_zoom / 2.5, 1.0, 3.0));
-            m_lensShader->setUniform("uAberration", 0.009f * zoomBoost);
-            m_lensShader->setUniform("uRimStrength", 0.20f);
+            m_lensShader->setUniform("uAberration", glass ? 0.009f * zoomBoost : 0.0f);
+            m_lensShader->setUniform("uRimStrength", glass ? 0.20f : 0.0f);
             m_lensShader->setUniform("uRimColor", QVector4D(1.0f, 1.0f, 1.0f, 1.0f));
+            m_lensShader->setUniform("uEdgeShade", glass ? 0.10f : 0.0f);
+            m_lensShader->setUniform("uWarp", warp ? 1.0f : 0.0f);
+            m_lensShader->setUniform("uUvOffset", QVector2D(float(uvOffsetX), float(uvOffsetY)));
+            m_lensShader->setUniform("uUvScale", QVector2D(float(uvScaleX), float(uvScaleY)));
+            m_lensShader->setUniform("uUvBounds", QVector4D(float(uvMinX), float(uvMinY),
+                                                           float(uvMaxX), float(uvMaxY)));
             m_lensShader->setUniform("uZoom", float(m_zoom));
 
             m_texture->bind();

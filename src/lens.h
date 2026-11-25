@@ -57,6 +57,14 @@ namespace KWin
         bool handleAxisEvent(PointerAxisEvent *event);
 
     private:
+        // Glass is the magnifying-glass look; Plain has no decoration at all;
+        // Warp is Plain plus a fisheye falloff that blends into 1x at the rim.
+        enum class Style {
+            Glass,
+            Plain,
+            Warp,
+        };
+
         void loadConfig();
         void setupActions();
 
@@ -69,6 +77,7 @@ namespace KWin
         void zoomOut();
         void radiusUp();
         void radiusDown();
+        void cycleStyle(int step);
 
         void slotMouseChanged(const QPointF &pos, const QPointF &oldPos,
                               Qt::MouseButtons buttons, Qt::MouseButtons oldButtons,
@@ -102,6 +111,7 @@ namespace KWin
         // the lens grows while the magnification goes up.
         qreal m_sourceRadius = 96.0;
         qreal m_targetSourceRadius = 96.0;
+        Style m_style = Style::Glass;
 
         QPointF m_center;
         QPointF m_targetCenter;
@@ -122,6 +132,8 @@ namespace KWin
         std::unique_ptr<QAction> m_radiusUpAction;
         std::unique_ptr<QAction> m_radiusDownAction;
         std::unique_ptr<QAction> m_pinchAction;
+        std::unique_ptr<QAction> m_styleNextAction;
+        std::unique_ptr<QAction> m_stylePrevAction;
 
         qreal m_lastPinchProgress = -1.0;
         qreal m_lastPinchSign = 0.0;
